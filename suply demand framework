@@ -1,0 +1,1382 @@
+#property copyright "ZoneGuard HUD EA"
+#property version   "2.70"
+#property strict
+
+#include <Trade\Trade.mqh>
+#include <Canvas\Canvas.mqh>
+
+//--- Inputs
+input double   InpInitialLot      = 0.03;      // Starting lot size
+input double   InpLotStep         = 0.01;      // Lot increment/decrement step
+input int      InpMaxTradesPerBox = 2;         // Max trades allowed per box
+input ulong    InpMagicNumber     = 20261124;  // EA Magic Number
+input int      InpEditMinutes     = 5;         // Editable minutes in each cycle (10 min lock + edit minutes)
+input uchar    InpFillAlpha       = 13;        // ~5% opacity (13 / 255)
+input bool     InpSaveSameDay     = true;      // Save boxes & counts for the current day
+input bool     InpAutoCloseOutBox = false;     // Optional: close EA positions if price leaves box
+
+//--- HUD & Control Names
+#define HUD_TITLE      "ZG_HUD_TITLE"
+#define HUD_LINE1      "ZG_HUD_LINE1"
+#define HUD_LINE2      "ZG_HUD_LINE2"
+#define HUD_LINE3      "ZG_HUD_LINE3"
+#define HUD_COL_HDR    "ZG_HUD_COL_HDR"
+#define HUD_COL_PREFIX "ZG_HUD_ROW_"
+
+#define BTN_DEMAND     "ZG_BTN_DEMAND"
+#define BTN_SUPPLY     "ZG_BTN_SUPPLY"
+#define BTN_FLIP       "ZG_BTN_FLIP"
+#define BTN_CONFIRM    "ZG_BTN_CONFIRM"
+#define BTN_EDIT_MODE  "ZG_BTN_EDIT_MODE"
+
+#define BTN_CLOSE      "ZG_BTN_CLOSE"
+#define BTN_BUY        "ZG_BTN_BUY"
+#define BTN_SELL       "ZG_BTN_SELL"
+
+#define BTN_LOT_MINUS  "ZG_BTN_LOT_MINUS"
+#define EDT_LOT_VAL    "ZG_EDT_LOT_VAL"
+#define BTN_LOT_PLUS   "ZG_BTN_LOT_PLUS"
+
+#define BTN_DEL_X      "ZG_BTN_DEL_X"
+
+#define RECT_PREFIX    "ZG_RECT_"
+#define CNVS_PREFIX    "ZG_CNVS_"
+#define TAG_PREFIX     "ZG_TAG_"
+
+#define MAX_COL_ROWS   12
+
+enum ENUM_ZONE_TYPE
+{
+   ZONE_NONE   = -1,
+   ZONE_DEMAND = 0,
+   ZONE_SUPPLY = 1,
+   ZONE_FLIP   = 2
+};
+
+enum ENUM_BOX_ACTION_MODE
+{
+   ACTION_RESIZE = 0,
+   ACTION_DELETE = 1
+};
+
+struct ZoneBox
+{
+   int            id;
+   string         rectName;
+   string         cnvsName;
+   string         tagName;
+   ENUM_ZONE_TYPE type;
+   int            tradesUsed;
+   bool           confirmed;
+   bool           canvasReady;
+   CCanvas        canvas;
+};
+
+CTrade               g_trade;
+ZoneBox              g_zones[];
+int                  g_zoneSeq = 0;
+double               g_lotSize = 0.03;
+bool                 g_eaPlacingOrder = false;
+int                  g_selectedZoneIdx = -1;
+ENUM_BOX_ACTION_MODE g_boxActionMode = ACTION_RESIZE;
+bool                 g_lastEditWindowState = false;
+
+// Drawing state
+ENUM_ZONE_TYPE g_drawMode = ZONE_NONE;
+bool           g_hasAnchor1 = false;
+datetime       g_anchorT1 = 0;
+double         g_anchorP1 = 0.0;
+
+//--- Date & Persistence Key Helpers
+string TodayStamp()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   return StringFormat("%04d%02d%02d", dt.year, dt.mon, dt.day);
+}
+
+string DayKeyPrefix()
+{
+   return StringFormat("ZG_%s_%s_%I64u_", TodayStamp(), _Symbol, InpMagicNumber);
+}
+
+//--- Zone & Direction Helpers
+string ZoneTag(ENUM_ZONE_TYPE zt)
+{
+   if(zt == ZONE_DEMAND) return "DEMAND";
+   if(zt == ZONE_SUPPLY) return "SUPPLY";
+   if(zt == ZONE_FLIP)   return "FLIP";
+   return "NONE";
+}
+
+string ZoneShortTag(ENUM_ZONE_TYPE zt)
+{
+   if(zt == ZONE_DEMAND) return "DEM";
+   if(zt == ZONE_SUPPLY) return "SUP";
+   if(zt == ZONE_FLIP)   return "FLP";
+   return "ZON";
+}
+
+ENUM_ZONE_TYPE ZoneTypeFromName(const string name)
+{
+   if(StringFind(name, RECT_PREFIX + "DEMAND_") == 0) return ZONE_DEMAND;
+   if(StringFind(name, RECT_PREFIX + "SUPPLY_") == 0) return ZONE_SUPPLY;
+   if(StringFind(name, RECT_PREFIX + "FLIP_")   == 0) return ZONE_FLIP;
+   return ZONE_DEMAND;
+}
+
+int ZoneIdFromName(const string name)
+{
+   string searchTags[3] = { RECT_PREFIX + "DEMAND_", RECT_PREFIX + "SUPPLY_", RECT_PREFIX + "FLIP_" };
+   for(int t = 0; t < 3; t++)
+   {
+      int pos = StringFind(name, searchTags[t]);
+      if(pos == 0)
+      {
+         string rest = StringSubstr(name, StringLen(searchTags[t]));
+         int sep = StringFind(rest, "_");
+         if(sep > 0)
+            return (int)StringToInteger(StringSubstr(rest, 0, sep));
+         return (int)StringToInteger(rest);
+      }
+   }
+   return -1;
+}
+
+string ZoneAllowedDirText(ENUM_ZONE_TYPE zt)
+{
+   if(zt == ZONE_DEMAND) return "BUY ONLY";
+   if(zt == ZONE_SUPPLY) return "SELL ONLY";
+   if(zt == ZONE_FLIP)   return "BUY & SELL";
+   return "NONE";
+}
+
+bool IsDirectionAllowedInZone(ENUM_ZONE_TYPE zt, bool isBuy)
+{
+   if(zt == ZONE_DEMAND) return isBuy;
+   if(zt == ZONE_SUPPLY) return !isBuy;
+   if(zt == ZONE_FLIP)   return true;
+   return false;
+}
+
+color ZoneColor(ENUM_ZONE_TYPE zt)
+{
+   if(zt == ZONE_DEMAND) return clrLimeGreen;
+   if(zt == ZONE_SUPPLY) return clrCrimson;
+   return clrGold;
+}
+
+uint ZoneFillArgb(ENUM_ZONE_TYPE zt)
+{
+   return ColorToARGB(ZoneColor(zt), InpFillAlpha);
+}
+
+int LotDigits()
+{
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(step >= 1.0)  return 0;
+   if(step >= 0.1)  return 1;
+   if(step >= 0.01) return 2;
+   return 3;
+}
+
+string FormatLot(double lots)
+{
+   return DoubleToString(lots, LotDigits());
+}
+
+double NormalizeLot(double lots)
+{
+   double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double stepLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(stepLot <= 0.0) stepLot = 0.01;
+
+   lots = MathMax(minLot, MathMin(maxLot, lots));
+   lots = MathRound(lots / stepLot) * stepLot;
+   return NormalizeDouble(lots, LotDigits());
+}
+
+void SyncLotControls()
+{
+   string lotStr = FormatLot(g_lotSize);
+   ObjectSetString(0, EDT_LOT_VAL, OBJPROP_TEXT, lotStr);
+   ObjectSetString(0, BTN_BUY,     OBJPROP_TEXT, "BUY "  + lotStr);
+   ObjectSetString(0, BTN_SELL,    OBJPROP_TEXT, "SELL " + lotStr);
+}
+
+void ApplyLotInputFromEdit()
+{
+   string raw = ObjectGetString(0, EDT_LOT_VAL, OBJPROP_TEXT);
+   StringReplace(raw, ",", ".");
+   double parsed = StringToDouble(raw);
+   if(parsed > 0.0)
+      g_lotSize = NormalizeLot(parsed);
+   SyncLotControls();
+   ChartRedraw(0);
+}
+
+// 10-minute lock window (0..599s) followed by InpEditMinutes editable window
+bool IsEditWindowOpen()
+{
+   int editMins = MathMax(1, MathMin(14, InpEditMinutes));
+   long cycleSecs = 600 + (long)editMins * 60;
+   long secInCycle = (long)TimeCurrent() % cycleSecs;
+   return (secInCycle >= 600);
+}
+
+int SecondsUntilCycleChange()
+{
+   int editMins = MathMax(1, MathMin(14, InpEditMinutes));
+   long cycleSecs = 600 + (long)editMins * 60;
+   long secInCycle = (long)TimeCurrent() % cycleSecs;
+   if(secInCycle < 600)
+      return (int)(600 - secInCycle);
+   return (int)(cycleSecs - secInCycle);
+}
+
+int FindZoneIndexById(int zoneId)
+{
+   for(int i = 0; i < ArraySize(g_zones); i++)
+   {
+      if(g_zones[i].id == zoneId)
+         return i;
+   }
+   return -1;
+}
+
+int FindZoneIndexByRect(const string rectName)
+{
+   for(int i = 0; i < ArraySize(g_zones); i++)
+   {
+      if(g_zones[i].rectName == rectName)
+         return i;
+   }
+   return -1;
+}
+
+int FindZoneIndexByTag(const string tagName)
+{
+   for(int i = 0; i < ArraySize(g_zones); i++)
+   {
+      if(g_zones[i].tagName == tagName)
+         return i;
+   }
+   return -1;
+}
+
+void SyncModeButtonText()
+{
+   if(ObjectFind(0, BTN_EDIT_MODE) < 0)
+      return;
+
+   if(g_boxActionMode == ACTION_DELETE)
+   {
+      ObjectSetString(0, BTN_EDIT_MODE, OBJPROP_TEXT, "MODE: DELETE");
+      ObjectSetInteger(0, BTN_EDIT_MODE, OBJPROP_BGCOLOR, clrMaroon);
+      ObjectSetInteger(0, BTN_EDIT_MODE, OBJPROP_COLOR, clrGold);
+   }
+   else
+   {
+      ObjectSetString(0, BTN_EDIT_MODE, OBJPROP_TEXT, "MODE: RESIZE");
+      ObjectSetInteger(0, BTN_EDIT_MODE, OBJPROP_BGCOLOR, clrDarkSlateGray);
+      ObjectSetInteger(0, BTN_EDIT_MODE, OBJPROP_COLOR, clrLimeGreen);
+   }
+}
+
+void SyncCreateButtonsState()
+{
+   bool editOpen = IsEditWindowOpen();
+   color demBg = editOpen ? clrForestGreen : clrDimGray;
+   color supBg = editOpen ? clrFireBrick   : clrDimGray;
+   color flpBg = editOpen ? clrGoldenrod   : clrDimGray;
+   color flpFg = editOpen ? clrBlack       : clrSilver;
+
+   if(ObjectFind(0, BTN_DEMAND) >= 0)
+   {
+      ObjectSetInteger(0, BTN_DEMAND, OBJPROP_BGCOLOR, demBg);
+      ObjectSetInteger(0, BTN_DEMAND, OBJPROP_COLOR, editOpen ? clrWhite : clrSilver);
+      ObjectSetInteger(0, BTN_DEMAND, OBJPROP_STATE, false);
+   }
+   if(ObjectFind(0, BTN_SUPPLY) >= 0)
+   {
+      ObjectSetInteger(0, BTN_SUPPLY, OBJPROP_BGCOLOR, supBg);
+      ObjectSetInteger(0, BTN_SUPPLY, OBJPROP_COLOR, editOpen ? clrWhite : clrSilver);
+      ObjectSetInteger(0, BTN_SUPPLY, OBJPROP_STATE, false);
+   }
+   if(ObjectFind(0, BTN_FLIP) >= 0)
+   {
+      ObjectSetInteger(0, BTN_FLIP, OBJPROP_BGCOLOR, flpBg);
+      ObjectSetInteger(0, BTN_FLIP, OBJPROP_COLOR, flpFg);
+      ObjectSetInteger(0, BTN_FLIP, OBJPROP_STATE, false);
+   }
+}
+
+void SetDeleteButtonVisible(bool visible)
+{
+   if(ObjectFind(0, BTN_DEL_X) < 0)
+      return;
+
+   ObjectSetInteger(0, BTN_DEL_X, OBJPROP_TIMEFRAMES, visible ? OBJ_ALL_PERIODS : OBJ_NO_PERIODS);
+   ObjectSetInteger(0, BTN_DEL_X, OBJPROP_STATE, false);
+}
+
+void SyncDeleteButtonState()
+{
+   if(!IsEditWindowOpen() || g_boxActionMode != ACTION_DELETE)
+   {
+      SetDeleteButtonVisible(false);
+      return;
+   }
+
+   if(g_selectedZoneIdx < 0 || g_selectedZoneIdx >= ArraySize(g_zones) ||
+      ObjectFind(0, g_zones[g_selectedZoneIdx].rectName) < 0)
+   {
+      g_selectedZoneIdx = -1;
+      SetDeleteButtonVisible(false);
+      return;
+   }
+
+   SetDeleteButtonVisible(true);
+}
+
+void DeleteSelectedZone()
+{
+   if(!IsEditWindowOpen() || g_boxActionMode != ACTION_DELETE)
+   {
+      SetDeleteButtonVisible(false);
+      ChartRedraw(0);
+      return;
+   }
+
+   if(g_selectedZoneIdx < 0 || g_selectedZoneIdx >= ArraySize(g_zones))
+   {
+      SetDeleteButtonVisible(false);
+      ChartRedraw(0);
+      return;
+   }
+
+   int idx = g_selectedZoneIdx;
+   if(g_zones[idx].canvasReady)
+      g_zones[idx].canvas.Destroy();
+   if(ObjectFind(0, g_zones[idx].tagName) >= 0)
+      ObjectDelete(0, g_zones[idx].tagName);
+   if(ObjectFind(0, g_zones[idx].rectName) >= 0)
+      ObjectDelete(0, g_zones[idx].rectName);
+
+   int total = ArraySize(g_zones);
+   for(int i = idx; i < total - 1; i++)
+      g_zones[i] = g_zones[i + 1];
+   ArrayResize(g_zones, total - 1);
+
+   g_selectedZoneIdx = -1;
+   SetDeleteButtonVisible(false);
+   SaveDayState();
+   UpdateHud();
+   ChartRedraw(0);
+}
+
+//--- Same-Day Persistence (GlobalVariables)
+void SaveDayState()
+{
+   if(!InpSaveSameDay)
+      return;
+
+   string pfx = DayKeyPrefix();
+   int count = ArraySize(g_zones);
+   GlobalVariableSet(pfx + "COUNT", (double)count);
+   GlobalVariableSet(pfx + "SEQ",   (double)g_zoneSeq);
+
+   for(int i = 0; i < count; i++)
+   {
+      string rName = g_zones[i].rectName;
+      if(ObjectFind(0, rName) < 0)
+         continue;
+
+      string itemPfx = pfx + "Z" + IntegerToString(i) + "_";
+      datetime t1 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 0);
+      double   p1 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 0);
+      datetime t2 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 1);
+      double   p2 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 1);
+
+      GlobalVariableSet(itemPfx + "ID",        (double)g_zones[i].id);
+      GlobalVariableSet(itemPfx + "TYPE",      (double)g_zones[i].type);
+      GlobalVariableSet(itemPfx + "TRADES",    (double)g_zones[i].tradesUsed);
+      GlobalVariableSet(itemPfx + "CONFIRMED", g_zones[i].confirmed ? 1.0 : 0.0);
+      GlobalVariableSet(itemPfx + "T1",        (double)t1);
+      GlobalVariableSet(itemPfx + "P1",        p1);
+      GlobalVariableSet(itemPfx + "T2",        (double)t2);
+      GlobalVariableSet(itemPfx + "P2",        p2);
+   }
+}
+
+void RegisterZoneStruct(int zId, const string rName, const string cName, const string tName,
+                        ENUM_ZONE_TYPE zt, int tradesUsed, bool confirmed)
+{
+   if(FindZoneIndexByRect(rName) >= 0)
+      return;
+
+   int idx = ArraySize(g_zones);
+   ArrayResize(g_zones, idx + 1);
+   g_zones[idx].id          = zId;
+   g_zones[idx].rectName    = rName;
+   g_zones[idx].cnvsName    = cName;
+   g_zones[idx].tagName     = tName;
+   g_zones[idx].type        = zt;
+   g_zones[idx].tradesUsed  = tradesUsed;
+   g_zones[idx].confirmed   = confirmed;
+   g_zones[idx].canvasReady = false;
+
+   if(zId > g_zoneSeq)
+      g_zoneSeq = zId;
+}
+
+void RestoreZonesOnInit()
+{
+   ArrayResize(g_zones, 0);
+
+   int totalRects = ObjectsTotal(0, 0, OBJ_RECTANGLE);
+   for(int j = 0; j < totalRects; j++)
+   {
+      string rName = ObjectName(0, j, 0, OBJ_RECTANGLE);
+      if(StringFind(rName, RECT_PREFIX) != 0)
+         continue;
+
+      if(FindZoneIndexByRect(rName) < 0)
+      {
+         ENUM_ZONE_TYPE zt = ZoneTypeFromName(rName);
+         int zId = ZoneIdFromName(rName);
+         if(zId <= 0)
+            zId = ++g_zoneSeq;
+
+         string suffix = StringSubstr(rName, StringLen(RECT_PREFIX));
+         string cName = CNVS_PREFIX + suffix;
+         string tName = TAG_PREFIX  + suffix;
+
+         ObjectSetInteger(0, rName, OBJPROP_COLOR, ZoneColor(zt));
+         ObjectSetInteger(0, rName, OBJPROP_STYLE, STYLE_SOLID);
+         ObjectSetInteger(0, rName, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(0, rName, OBJPROP_FILL, false);
+         ObjectSetInteger(0, rName, OBJPROP_BACK, true);
+         ObjectSetInteger(0, rName, OBJPROP_SELECTABLE, IsEditWindowOpen() && g_boxActionMode == ACTION_RESIZE);
+         ObjectSetInteger(0, rName, OBJPROP_SELECTED, false);
+
+         RegisterZoneStruct(zId, rName, cName, tName, zt, 0, false);
+      }
+   }
+
+   if(InpSaveSameDay)
+   {
+      string pfx = DayKeyPrefix();
+      if(GlobalVariableCheck(pfx + "COUNT"))
+      {
+         int savedCount = (int)GlobalVariableGet(pfx + "COUNT");
+         if(GlobalVariableCheck(pfx + "SEQ"))
+            g_zoneSeq = MathMax(g_zoneSeq, (int)GlobalVariableGet(pfx + "SEQ"));
+
+         for(int i = 0; i < savedCount; i++)
+         {
+            string itemPfx = pfx + "Z" + IntegerToString(i) + "_";
+            if(!GlobalVariableCheck(itemPfx + "ID") || !GlobalVariableCheck(itemPfx + "TYPE"))
+               continue;
+
+            int zId           = (int)GlobalVariableGet(itemPfx + "ID");
+            ENUM_ZONE_TYPE zt = (ENUM_ZONE_TYPE)(int)GlobalVariableGet(itemPfx + "TYPE");
+            int tradesUsed    = GlobalVariableCheck(itemPfx + "TRADES") ? (int)GlobalVariableGet(itemPfx + "TRADES") : 0;
+            bool confirmed    = GlobalVariableCheck(itemPfx + "CONFIRMED") ? (GlobalVariableGet(itemPfx + "CONFIRMED") > 0.5) : false;
+            datetime t1       = GlobalVariableCheck(itemPfx + "T1") ? (datetime)(long)GlobalVariableGet(itemPfx + "T1") : 0;
+            double p1         = GlobalVariableCheck(itemPfx + "P1") ? GlobalVariableGet(itemPfx + "P1") : 0.0;
+            datetime t2       = GlobalVariableCheck(itemPfx + "T2") ? (datetime)(long)GlobalVariableGet(itemPfx + "T2") : 0;
+            double p2         = GlobalVariableCheck(itemPfx + "P2") ? GlobalVariableGet(itemPfx + "P2") : 0.0;
+
+            int existingIdx = FindZoneIndexById(zId);
+            if(existingIdx >= 0)
+            {
+               g_zones[existingIdx].tradesUsed = tradesUsed;
+               g_zones[existingIdx].confirmed  = confirmed;
+               continue;
+            }
+
+            string idStr = IntegerToString(zId) + "_saved_" + IntegerToString(i);
+            string rName = RECT_PREFIX + ZoneTag(zt) + "_" + idStr;
+            string cName = CNVS_PREFIX + ZoneTag(zt) + "_" + idStr;
+            string tName = TAG_PREFIX  + ZoneTag(zt) + "_" + idStr;
+
+            if(ObjectFind(0, rName) < 0 && t1 > 0 && t2 > 0 && p1 > 0.0 && p2 > 0.0)
+               ObjectCreate(0, rName, OBJ_RECTANGLE, 0, t1, p1, t2, p2);
+
+            if(ObjectFind(0, rName) >= 0)
+            {
+               ObjectSetInteger(0, rName, OBJPROP_COLOR, ZoneColor(zt));
+               ObjectSetInteger(0, rName, OBJPROP_STYLE, STYLE_SOLID);
+               ObjectSetInteger(0, rName, OBJPROP_WIDTH, 1);
+               ObjectSetInteger(0, rName, OBJPROP_FILL, false);
+               ObjectSetInteger(0, rName, OBJPROP_BACK, true);
+               ObjectSetInteger(0, rName, OBJPROP_SELECTABLE, IsEditWindowOpen() && g_boxActionMode == ACTION_RESIZE);
+               ObjectSetInteger(0, rName, OBJPROP_SELECTED, false);
+
+               RegisterZoneStruct(zId, rName, cName, tName, zt, tradesUsed, confirmed);
+            }
+         }
+      }
+   }
+}
+
+//--- UI Helpers (HUD style)
+void CreateHudLabel(const string name, const string text, int x, int y, color col, int fontSize = 9, const string fontName = "Consolas")
+{
+   if(ObjectFind(0, name) >= 0)
+      ObjectDelete(0, name);
+
+   if(!ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0))
+      return;
+
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetString(0, name, OBJPROP_FONT, fontName);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, col);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+void CreateHudButton(const string name, const string text, int x, int y, int w, int h, color bg, color fg = clrWhite, int fontSize = 9)
+{
+   if(ObjectFind(0, name) >= 0)
+      ObjectDelete(0, name);
+
+   if(!ObjectCreate(0, name, OBJ_BUTTON, 0, 0, 0))
+      return;
+
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, clrSilver);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, fg);
+   ObjectSetString(0, name, OBJPROP_FONT, "Consolas");
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_STATE, false);
+}
+
+void CreateLotEdit(const string name, int x, int y, int w, int h)
+{
+   if(ObjectFind(0, name) >= 0)
+      ObjectDelete(0, name);
+
+   if(!ObjectCreate(0, name, OBJ_EDIT, 0, 0, 0))
+      return;
+
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, clrBlack);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, clrDimGray);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clrGold);
+   ObjectSetString(0, name, OBJPROP_FONT, "Consolas");
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 10);
+   ObjectSetInteger(0, name, OBJPROP_ALIGN, ALIGN_CENTER);
+   ObjectSetString(0, name, OBJPROP_TEXT, FormatLot(g_lotSize));
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+}
+
+void CreateZoneColumnControls(int colX, int colY)
+{
+   CreateHudLabel(HUD_COL_HDR, "ZONES", colX, colY, clrDodgerBlue, 9);
+   for(int i = 0; i < MAX_COL_ROWS; i++)
+   {
+      string rowName = HUD_COL_PREFIX + IntegerToString(i);
+      CreateHudLabel(rowName, "", colX, colY + 18 + i * 16, clrSilver, 8);
+      ObjectSetInteger(0, rowName, OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
+   }
+}
+
+void UpdateZoneColumn(bool editOpen)
+{
+   if(ObjectFind(0, HUD_COL_HDR) >= 0)
+      ObjectSetInteger(0, HUD_COL_HDR, OBJPROP_TIMEFRAMES, editOpen ? OBJ_ALL_PERIODS : OBJ_NO_PERIODS);
+
+   for(int i = 0; i < MAX_COL_ROWS; i++)
+   {
+      string rowName = HUD_COL_PREFIX + IntegerToString(i);
+      if(ObjectFind(0, rowName) < 0)
+         continue;
+
+      if(!editOpen || i >= ArraySize(g_zones))
+      {
+         ObjectSetInteger(0, rowName, OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
+         continue;
+      }
+
+      bool isSel = (i == g_selectedZoneIdx);
+      string prefix = isSel ? ">" : " ";
+      string txt = StringFormat("%s#%d %s %d/%d",
+                                prefix,
+                                g_zones[i].id,
+                                ZoneShortTag(g_zones[i].type),
+                                g_zones[i].tradesUsed,
+                                InpMaxTradesPerBox);
+
+      ObjectSetInteger(0, rowName, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+      ObjectSetInteger(0, rowName, OBJPROP_COLOR, isSel ? clrLimeGreen : ZoneColor(g_zones[i].type));
+      ObjectSetString(0, rowName, OBJPROP_TEXT, txt);
+   }
+}
+
+int FindContainingZone(double price, datetime nowTime, bool checkTime = false)
+{
+   for(int i = ArraySize(g_zones) - 1; i >= 0; i--)
+   {
+      string rName = g_zones[i].rectName;
+      if(ObjectFind(0, rName) < 0)
+         continue;
+
+      double p1 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 0);
+      double p2 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 1);
+      datetime t1 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 0);
+      datetime t2 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 1);
+
+      double hi = MathMax(p1, p2);
+      double lo = MathMin(p1, p2);
+      datetime tStart = MathMin(t1, t2);
+      datetime tEnd   = MathMax(t1, t2);
+
+      bool priceOk = (price >= lo && price <= hi);
+      bool timeOk  = (!checkTime) || (nowTime >= tStart && nowTime <= tEnd);
+
+      if(priceOk && timeOk)
+         return i;
+   }
+   return -1;
+}
+
+int HitTestZoneAtXY(int x, int y)
+{
+   datetime tClick = 0;
+   double   pClick = 0.0;
+   int      subWin = 0;
+   if(!ChartXYToTimePrice(0, x, y, subWin, tClick, pClick))
+      return -1;
+
+   for(int i = ArraySize(g_zones) - 1; i >= 0; i--)
+   {
+      string rName = g_zones[i].rectName;
+      if(ObjectFind(0, rName) < 0)
+         continue;
+
+      double p1 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 0);
+      double p2 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 1);
+      datetime t1 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 0);
+      datetime t2 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 1);
+
+      double hi = MathMax(p1, p2);
+      double lo = MathMin(p1, p2);
+      datetime tStart = MathMin(t1, t2);
+      datetime tEnd   = MathMax(t1, t2);
+
+      if(pClick >= lo && pClick <= hi && tClick >= tStart && tClick <= tEnd)
+         return i;
+   }
+   return -1;
+}
+
+void UpdateHud()
+{
+   bool editOpen = IsEditWindowOpen();
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   int activeIdx = FindContainingZone(bid, TimeCurrent(), true);
+   int remSec = SecondsUntilCycleChange();
+   int mm = remSec / 60;
+   int ss = remSec % 60;
+
+   string l1;
+   color  c1 = clrSilver;
+   if(editOpen && g_selectedZoneIdx >= 0 && g_selectedZoneIdx < ArraySize(g_zones))
+   {
+      if(g_boxActionMode == ACTION_DELETE)
+         l1 = StringFormat("DEL #%d (%s) -> Click X", g_zones[g_selectedZoneIdx].id, ZoneShortTag(g_zones[g_selectedZoneIdx].type));
+      else
+         l1 = StringFormat("RESIZE #%d (%s) -> Drag corners", g_zones[g_selectedZoneIdx].id, ZoneShortTag(g_zones[g_selectedZoneIdx].type));
+      c1 = clrGold;
+   }
+   else
+   {
+      string actStr = (g_boxActionMode == ACTION_DELETE) ? "DEL" : "RESIZE";
+      l1 = StringFormat("Boxes: %d | %s (%s)",
+                        ArraySize(g_zones),
+                        editOpen ? "EDITABLE" : "LOCKED",
+                        actStr);
+      c1 = editOpen ? clrLimeGreen : clrWhite;
+   }
+
+   string l2;
+   color  c2;
+   if(activeIdx >= 0)
+   {
+      l2 = StringFormat("%s [%s] Trades: %d/%d",
+                        ZoneTag(g_zones[activeIdx].type),
+                        ZoneAllowedDirText(g_zones[activeIdx].type),
+                        g_zones[activeIdx].tradesUsed,
+                        InpMaxTradesPerBox);
+      c2 = (g_zones[activeIdx].tradesUsed >= InpMaxTradesPerBox) ? clrTomato : clrLimeGreen;
+   }
+   else
+   {
+      l2 = "OUTSIDE ZONES: Trading Disabled";
+      c2 = clrTomato;
+   }
+
+   string l3 = editOpen
+      ? StringFormat("Editable Window: %02d:%02d left", mm, ss)
+      : StringFormat("Locked (No Edit/Create): %02d:%02d", mm, ss);
+   color c3 = editOpen ? clrLimeGreen : clrDodgerBlue;
+
+   ObjectSetString(0, HUD_LINE1, OBJPROP_TEXT, l1);
+   ObjectSetInteger(0, HUD_LINE1, OBJPROP_COLOR, c1);
+
+   ObjectSetString(0, HUD_LINE2, OBJPROP_TEXT, l2);
+   ObjectSetInteger(0, HUD_LINE2, OBJPROP_COLOR, c2);
+
+   ObjectSetString(0, HUD_LINE3, OBJPROP_TEXT, l3);
+   ObjectSetInteger(0, HUD_LINE3, OBJPROP_COLOR, c3);
+
+   SyncLotControls();
+   SyncCreateButtonsState();
+   SyncModeButtonText();
+   SyncDeleteButtonState();
+   UpdateZoneColumn(editOpen);
+}
+
+//--- Box Number Badge & Canvas Management
+void SyncBoxNumberBadge(int idx, bool editOpen)
+{
+   if(idx < 0 || idx >= ArraySize(g_zones))
+      return;
+
+   string rName = g_zones[idx].rectName;
+   string tName = g_zones[idx].tagName;
+
+   if(!editOpen || ObjectFind(0, rName) < 0)
+   {
+      if(ObjectFind(0, tName) >= 0)
+         ObjectSetInteger(0, tName, OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
+      return;
+   }
+
+   datetime t1 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 0);
+   double   p1 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 0);
+   datetime t2 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 1);
+   double   p2 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 1);
+
+   datetime tLeft = (t1 < t2) ? t1 : t2;
+   double   pTop  = MathMax(p1, p2);
+
+   if(ObjectFind(0, tName) < 0)
+   {
+      if(!ObjectCreate(0, tName, OBJ_TEXT, 0, tLeft, pTop))
+         return;
+   }
+
+   bool isSel = (idx == g_selectedZoneIdx);
+   string badgeTxt = isSel
+      ? ((g_boxActionMode == ACTION_DELETE)
+         ? StringFormat(" [%d DEL?] ", g_zones[idx].id)
+         : StringFormat(" [%d RESIZE] ", g_zones[idx].id))
+      : StringFormat(" #%d ", g_zones[idx].id);
+
+   ObjectSetInteger(0, tName, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+   ObjectSetInteger(0, tName, OBJPROP_TIME, 0, tLeft);
+   ObjectSetDouble(0, tName, OBJPROP_PRICE, 0, pTop);
+   ObjectSetString(0, tName, OBJPROP_FONT, "Consolas");
+   ObjectSetInteger(0, tName, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, tName, OBJPROP_COLOR, isSel ? clrWhite : ZoneColor(g_zones[idx].type));
+   ObjectSetString(0, tName, OBJPROP_TEXT, badgeTxt);
+   ObjectSetInteger(0, tName, OBJPROP_SELECTABLE, false);
+}
+
+void RedrawBoxCanvas(int idx)
+{
+   if(idx < 0 || idx >= ArraySize(g_zones))
+      return;
+
+   string rName = g_zones[idx].rectName;
+   if(ObjectFind(0, rName) < 0)
+      return;
+
+   bool editOpen = IsEditWindowOpen();
+   SyncBoxNumberBadge(idx, editOpen);
+
+   datetime t1 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 0);
+   double   p1 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 0);
+   datetime t2 = (datetime)ObjectGetInteger(0, rName, OBJPROP_TIME, 1);
+   double   p2 = ObjectGetDouble(0, rName, OBJPROP_PRICE, 1);
+
+   int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+   bool ok1 = ChartTimePriceToXY(0, 0, t1, p1, x1, y1);
+   bool ok2 = ChartTimePriceToXY(0, 0, t2, p2, x2, y2);
+
+   int left   = MathMin(x1, x2);
+   int right  = MathMax(x1, x2);
+   int top    = MathMin(y1, y2);
+   int bottom = MathMax(y1, y2);
+
+   int width  = right - left;
+   int height = bottom - top;
+
+   if(!ok1 || !ok2 || width < 4 || height < 4)
+   {
+      if(g_zones[idx].canvasReady)
+         ObjectSetInteger(0, g_zones[idx].cnvsName, OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
+      return;
+   }
+
+   if(!g_zones[idx].canvasReady)
+   {
+      if(!g_zones[idx].canvas.CreateBitmapLabel(0, 0, g_zones[idx].cnvsName, left, top, width, height, COLOR_FORMAT_ARGB_NORMALIZE))
+         return;
+      g_zones[idx].canvasReady = true;
+      ObjectSetInteger(0, g_zones[idx].cnvsName, OBJPROP_SELECTABLE, false);
+   }
+   else
+   {
+      ObjectSetInteger(0, g_zones[idx].cnvsName, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+      ObjectSetInteger(0, g_zones[idx].cnvsName, OBJPROP_XDISTANCE, left);
+      ObjectSetInteger(0, g_zones[idx].cnvsName, OBJPROP_YDISTANCE, top);
+      ObjectSetInteger(0, g_zones[idx].cnvsName, OBJPROP_SELECTABLE, false);
+      if(g_zones[idx].canvas.Width() != width || g_zones[idx].canvas.Height() != height)
+         g_zones[idx].canvas.Resize(width, height);
+   }
+
+   g_zones[idx].canvas.Erase(0x00000000);
+   g_zones[idx].canvas.FillRectangle(1, 1, width - 2, height - 2, ZoneFillArgb(g_zones[idx].type));
+   g_zones[idx].canvas.Update(false);
+}
+
+void RedrawAllCanvases()
+{
+   for(int i = 0; i < ArraySize(g_zones); i++)
+      RedrawBoxCanvas(i);
+}
+
+void ApplyBoxSelectionAndPermissions(bool forceSelectionState)
+{
+   bool editOpen = IsEditWindowOpen();
+   if(!editOpen)
+      g_selectedZoneIdx = -1;
+
+   bool allowResize = editOpen && (g_boxActionMode == ACTION_RESIZE);
+
+   for(int i = 0; i < ArraySize(g_zones); i++)
+   {
+      string rName = g_zones[i].rectName;
+      if(ObjectFind(0, rName) < 0)
+         continue;
+
+      ObjectSetInteger(0, rName, OBJPROP_SELECTABLE, allowResize);
+
+      if(!allowResize)
+      {
+         ObjectSetInteger(0, rName, OBJPROP_SELECTED, false);
+      }
+      else if(forceSelectionState)
+      {
+         ObjectSetInteger(0, rName, OBJPROP_SELECTED, (i == g_selectedZoneIdx));
+      }
+
+      bool isHighlight = (editOpen && i == g_selectedZoneIdx);
+      ObjectSetInteger(0, rName, OBJPROP_WIDTH, isHighlight ? 2 : 1);
+
+      SyncBoxNumberBadge(i, editOpen);
+   }
+}
+
+void SelectZoneForAction(int zIdx)
+{
+   if(zIdx < 0 || zIdx >= ArraySize(g_zones))
+      return;
+
+   g_selectedZoneIdx = zIdx;
+   ApplyBoxSelectionAndPermissions(true);
+   UpdateHud();
+   ChartRedraw(0);
+}
+
+void ConfirmAllZones()
+{
+   for(int i = 0; i < ArraySize(g_zones); i++)
+   {
+      g_zones[i].confirmed = true;
+      if(ObjectFind(0, g_zones[i].rectName) >= 0)
+      {
+         ObjectSetInteger(0, g_zones[i].rectName, OBJPROP_SELECTED, false);
+         ObjectSetInteger(0, g_zones[i].rectName, OBJPROP_WIDTH, 1);
+      }
+   }
+   g_selectedZoneIdx = -1;
+   ApplyBoxSelectionAndPermissions(true);
+   SaveDayState();
+   UpdateHud();
+   ChartRedraw(0);
+}
+
+void FinalizeDrawnBox(ENUM_ZONE_TYPE zt, datetime t1, double p1, datetime t2, double p2)
+{
+   g_zoneSeq++;
+   string tag   = ZoneTag(zt);
+   string idStr = IntegerToString(g_zoneSeq) + "_" + IntegerToString((int)TimeCurrent());
+   string rName = RECT_PREFIX + tag + "_" + idStr;
+   string cName = CNVS_PREFIX + tag + "_" + idStr;
+   string tName = TAG_PREFIX  + tag + "_" + idStr;
+
+   if(!ObjectCreate(0, rName, OBJ_RECTANGLE, 0, t1, p1, t2, p2))
+      return;
+
+   color col = ZoneColor(zt);
+   ObjectSetInteger(0, rName, OBJPROP_COLOR, col);
+   ObjectSetInteger(0, rName, OBJPROP_STYLE, STYLE_SOLID);
+   ObjectSetInteger(0, rName, OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, rName, OBJPROP_FILL, false);
+   ObjectSetInteger(0, rName, OBJPROP_BACK, true);
+   ObjectSetInteger(0, rName, OBJPROP_SELECTABLE, IsEditWindowOpen() && g_boxActionMode == ACTION_RESIZE);
+   ObjectSetInteger(0, rName, OBJPROP_SELECTED, false);
+
+   RegisterZoneStruct(g_zoneSeq, rName, cName, tName, zt, 0, false);
+   int idx = FindZoneIndexByRect(rName);
+
+   SaveDayState();
+   if(idx >= 0)
+      RedrawBoxCanvas(idx);
+   UpdateHud();
+   ChartRedraw(0);
+}
+
+// Places a new zone rectangle in the center of the visible chart area
+void CreateZoneInChartCenter(ENUM_ZONE_TYPE zt)
+{
+   if(!IsEditWindowOpen())
+   {
+      Print("Blocked: Cannot create ", ZoneTag(zt), " box during the 10-minute locked window.");
+      UpdateHud();
+      ChartRedraw(0);
+      return;
+   }
+
+   int chartW = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS, 0);
+   int chartH = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS, 0);
+
+   datetime t1 = 0, t2 = 0;
+   double   p1 = 0.0, p2 = 0.0;
+   int      subWin = 0;
+
+   int xLeft   = (int)(chartW * 0.35);
+   int xRight  = (int)(chartW * 0.65);
+   int yTop    = (int)(chartH * 0.42);
+   int yBottom = (int)(chartH * 0.58);
+
+   bool okLeft  = ChartXYToTimePrice(0, xLeft,  yTop,    subWin, t1, p1);
+   bool okRight = ChartXYToTimePrice(0, xRight, yBottom, subWin, t2, p2);
+
+   if(!okLeft || !okRight || t1 <= 0 || t2 <= 0)
+   {
+      double priceMin = ChartGetDouble(0, CHART_PRICE_MIN, 0);
+      double priceMax = ChartGetDouble(0, CHART_PRICE_MAX, 0);
+      double spanP = (priceMax > priceMin) ? (priceMax - priceMin) : (SymbolInfoDouble(_Symbol, SYMBOL_BID) * 0.005);
+      double midP  = (priceMax > priceMin) ? ((priceMax + priceMin) * 0.5) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+      int secPerBar = PeriodSeconds(_Period);
+      if(secPerBar <= 0) secPerBar = 60;
+      datetime nowT = TimeCurrent();
+      t1 = nowT - secPerBar * 15;
+      t2 = nowT + secPerBar * 5;
+      p1 = midP + spanP * 0.08;
+      p2 = midP - spanP * 0.08;
+   }
+
+   g_drawMode   = ZONE_NONE;
+   g_hasAnchor1 = false;
+   ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+
+   FinalizeDrawnBox(zt, t1, p1, t2, p2);
+
+   int createdIdx = ArraySize(g_zones) - 1;
+   if(createdIdx >= 0)
+   {
+      g_boxActionMode = ACTION_RESIZE;
+      SelectZoneForAction(createdIdx);
+   }
+}
+
+//--- Trade Actions (No SL/TP, Inside-Zone Gate, Direction Rule & Max 2 Per Box)
+void CloseSymbolPositions()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetString(POSITION_SYMBOL) == _Symbol)
+            g_trade.PositionClose(ticket);
+      }
+   }
+}
+
+void ExecuteInsideZone(bool isBuy)
+{
+   ApplyLotInputFromEdit();
+
+   double px = SymbolInfoDouble(_Symbol, isBuy ? SYMBOL_ASK : SYMBOL_BID);
+   int zIdx = FindContainingZone(px, TimeCurrent(), true);
+
+   if(zIdx < 0)
+   {
+      Print("Blocked: Price is outside all zone boxes.");
+      return;
+   }
+
+   ENUM_ZONE_TYPE zType = g_zones[zIdx].type;
+   if(!IsDirectionAllowedInZone(zType, isBuy))
+   {
+      Print("Blocked: ", (isBuy ? "BUY" : "SELL"), " is not allowed in ", ZoneTag(zType), " zone (", ZoneAllowedDirText(zType), ").");
+      return;
+   }
+
+   if(g_zones[zIdx].tradesUsed >= InpMaxTradesPerBox)
+   {
+      Print("Blocked: Box ID ", g_zones[zIdx].id, " (", ZoneTag(zType), ") already reached max ", InpMaxTradesPerBox, " trades.");
+      return;
+   }
+
+   string cmt = "ZG_ID:" + IntegerToString(g_zones[zIdx].id);
+   g_eaPlacingOrder = true;
+   bool sent = isBuy
+      ? g_trade.Buy(g_lotSize, _Symbol, px, 0.0, 0.0, cmt)
+      : g_trade.Sell(g_lotSize, _Symbol, px, 0.0, 0.0, cmt);
+   g_eaPlacingOrder = false;
+
+   if(!sent)
+      Print("Order failed. Retcode: ", g_trade.ResultRetcode(), " - ", g_trade.ResultRetcodeDescription());
+}
+
+//--- Event Handlers
+int OnInit()
+{
+   g_lotSize = NormalizeLot(InpInitialLot);
+   g_trade.SetExpertMagicNumber(InpMagicNumber);
+   g_selectedZoneIdx = -1;
+   g_boxActionMode   = ACTION_RESIZE;
+   g_lastEditWindowState = IsEditWindowOpen();
+
+   int x = 14, y = 24;
+   int w = 88, h = 25, gap = 6;
+
+   CreateHudLabel(HUD_TITLE, "=== ZONE GUARD by Altin ===", x, y, clrDodgerBlue, 10);
+   CreateHudLabel(HUD_LINE1, "", x, y + 22, clrWhite, 9);
+   CreateHudLabel(HUD_LINE2, "", x, y + 40, clrTomato, 9);
+   CreateHudLabel(HUD_LINE3, "", x, y + 58, clrDodgerBlue, 9);
+
+   int bY = y + 82;
+   CreateHudButton(BTN_DEMAND,  "Demand",    x,                 bY, w, h, clrForestGreen, clrWhite);
+   CreateHudButton(BTN_SUPPLY,  "Supply",    x + (w + gap),     bY, w, h, clrFireBrick,   clrWhite);
+   CreateHudButton(BTN_FLIP,    "Flip Zone", x + 2 * (w + gap), bY, w, h, clrGoldenrod,   clrBlack);
+
+   int cY = bY + h + gap;
+   int halfW = (w * 3 + gap * 2 - gap) / 2;
+   CreateHudButton(BTN_CONFIRM,   "CONFIRM BOXES", x,               cY, halfW, h, clrDarkSlateGray, clrLimeGreen);
+   CreateHudButton(BTN_EDIT_MODE, "MODE: RESIZE",  x + halfW + gap, cY, halfW, h, clrDarkSlateGray, clrLimeGreen);
+
+   int tY = cY + h + 12;
+   CreateHudButton(BTN_CLOSE, "CLOSE", x, tY, w * 3 + gap * 2, h, clrDimGray, clrWhite);
+
+   int bsY = tY + h + gap;
+   int bsW = (w * 3 + gap * 2 - gap) / 2;
+   CreateHudButton(BTN_BUY,  "BUY "  + FormatLot(g_lotSize), x,           bsY, bsW, h + 4, clrDodgerBlue, clrWhite);
+   CreateHudButton(BTN_SELL, "SELL " + FormatLot(g_lotSize), x + bsW + gap, bsY, bsW, h + 4, clrTomato,     clrWhite);
+
+   int lY = bsY + (h + 4) + 10;
+   int stepW = 34, editW = 92;
+   CreateHudButton(BTN_LOT_MINUS, "-", x,                         lY, stepW, h, clrDarkSlateGray, clrWhite, 11);
+   CreateLotEdit(EDT_LOT_VAL,         x + stepW + gap,           lY, editW, h);
+   CreateHudButton(BTN_LOT_PLUS,  "+", x + stepW + editW + gap * 2, lY, stepW, h, clrDarkSlateGray, clrWhite, 11);
+
+   int delY = lY + h + 8;
+   CreateHudButton(BTN_DEL_X, "X", x, delY, stepW, h, clrFireBrick, clrWhite, 11);
+   SetDeleteButtonVisible(false);
+
+   int colX = x + w * 3 + gap * 2 + 16;
+   CreateZoneColumnControls(colX, y);
+
+   RestoreZonesOnInit();
+   ApplyBoxSelectionAndPermissions(true);
+   SyncLotControls();
+   SyncModeButtonText();
+   SyncCreateButtonsState();
+   RedrawAllCanvases();
+   UpdateHud();
+
+   EventSetTimer(1);
+   ChartRedraw(0);
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+   SaveDayState();
+
+   ObjectDelete(0, HUD_TITLE);
+   ObjectDelete(0, HUD_LINE1);
+   ObjectDelete(0, HUD_LINE2);
+   ObjectDelete(0, HUD_LINE3);
+   ObjectDelete(0, HUD_COL_HDR);
+   for(int r = 0; r < MAX_COL_ROWS; r++)
+      ObjectDelete(0, HUD_COL_PREFIX + IntegerToString(r));
+
+   ObjectDelete(0, BTN_DEMAND);
+   ObjectDelete(0, BTN_SUPPLY);
+   ObjectDelete(0, BTN_FLIP);
+   ObjectDelete(0, BTN_CONFIRM);
+   ObjectDelete(0, BTN_EDIT_MODE);
+   ObjectDelete(0, BTN_CLOSE);
+   ObjectDelete(0, BTN_BUY);
+   ObjectDelete(0, BTN_SELL);
+   ObjectDelete(0, BTN_LOT_MINUS);
+   ObjectDelete(0, EDT_LOT_VAL);
+   ObjectDelete(0, BTN_LOT_PLUS);
+   ObjectDelete(0, BTN_DEL_X);
+
+   bool keepRectsOnChart = (reason == REASON_CHARTCHANGE);
+
+   for(int i = 0; i < ArraySize(g_zones); i++)
+   {
+      if(g_zones[i].canvasReady)
+         g_zones[i].canvas.Destroy();
+      if(ObjectFind(0, g_zones[i].tagName) >= 0)
+         ObjectDelete(0, g_zones[i].tagName);
+      if(!keepRectsOnChart && ObjectFind(0, g_zones[i].rectName) >= 0)
+         ObjectDelete(0, g_zones[i].rectName);
+   }
+   ArrayFree(g_zones);
+   ChartRedraw(0);
+}
+
+void OnTimer()
+{
+   bool editOpen = IsEditWindowOpen();
+   UpdateHud();
+
+   if(editOpen != g_lastEditWindowState)
+   {
+      g_lastEditWindowState = editOpen;
+      if(!editOpen)
+      {
+         g_drawMode   = ZONE_NONE;
+         g_hasAnchor1 = false;
+         ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+      }
+      ApplyBoxSelectionAndPermissions(true);
+      RedrawAllCanvases();
+      ChartRedraw(0);
+   }
+
+   if(InpAutoCloseOutBox && PositionsTotal() > 0)
+   {
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      if(FindContainingZone(bid, TimeCurrent(), true) == -1)
+         CloseSymbolPositions();
+   }
+}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id == CHARTEVENT_OBJECT_CLICK)
+   {
+      if(sparam == BTN_DEMAND)
+      {
+         CreateZoneInChartCenter(ZONE_DEMAND);
+         ObjectSetInteger(0, BTN_DEMAND, OBJPROP_STATE, false);
+      }
+      else if(sparam == BTN_SUPPLY)
+      {
+         CreateZoneInChartCenter(ZONE_SUPPLY);
+         ObjectSetInteger(0, BTN_SUPPLY, OBJPROP_STATE, false);
+      }
+      else if(sparam == BTN_FLIP)
+      {
+         CreateZoneInChartCenter(ZONE_FLIP);
+         ObjectSetInteger(0, BTN_FLIP, OBJPROP_STATE, false);
+      }
+      else if(sparam == BTN_CONFIRM)
+      {
+         ConfirmAllZones();
+         ObjectSetInteger(0, BTN_CONFIRM, OBJPROP_STATE, false);
+      }
+      else if(sparam == BTN_EDIT_MODE)
+      {
+         g_boxActionMode = (g_boxActionMode == ACTION_RESIZE) ? ACTION_DELETE : ACTION_RESIZE;
+         g_selectedZoneIdx = -1;
+         ObjectSetInteger(0, BTN_EDIT_MODE, OBJPROP_STATE, false);
+         SyncModeButtonText();
+         ApplyBoxSelectionAndPermissions(true);
+         UpdateHud();
+         ChartRedraw(0);
+      }
+      else if(sparam == BTN_CLOSE)
+      {
+         CloseSymbolPositions();
+         ObjectSetInteger(0, BTN_CLOSE, OBJPROP_STATE, false);
+      }
+      else if(sparam == BTN_BUY)
+      {
+         ExecuteInsideZone(true);
+         ObjectSetInteger(0, BTN_BUY, OBJPROP_STATE, false);
+      }
+      else if(sparam == BTN_SELL)
+      {
+         ExecuteInsideZone(false);
+         ObjectSetInteger(0, BTN_SELL, OBJPROP_STATE, false);
+      }
+      else if(sparam == BTN_LOT_MINUS)
+      {
+         g_lotSize = NormalizeLot(g_lotSize - InpLotStep);
+         ObjectSetInteger(0, BTN_LOT_MINUS, OBJPROP_STATE, false);
+         SyncLotControls();
+         ChartRedraw(0);
+      }
+      else if(sparam == BTN_LOT_PLUS)
+      {
+         g_lotSize = NormalizeLot(g_lotSize + InpLotStep);
+         ObjectSetInteger(0, BTN_LOT_PLUS, OBJPROP_STATE, false);
+         SyncLotControls();
+         ChartRedraw(0);
+      }
+      else if(sparam == BTN_DEL_X)
+      {
+         DeleteSelectedZone();
+      }
+      else if(IsEditWindowOpen())
+      {
+         int zIdx = FindZoneIndexByRect(sparam);
+         if(zIdx < 0)
+            zIdx = FindZoneIndexByTag(sparam);
+
+         if(zIdx >= 0)
+            SelectZoneForAction(zIdx);
+      }
+   }
+   else if(id == CHARTEVENT_OBJECT_ENDEDIT && sparam == EDT_LOT_VAL)
+   {
+      ApplyLotInputFromEdit();
+   }
+   else if(id == CHARTEVENT_CLICK)
+   {
+      if(IsEditWindowOpen())
+      {
+         int hitIdx = HitTestZoneAtXY((int)lparam, (int)dparam);
+         if(hitIdx >= 0)
+            SelectZoneForAction(hitIdx);
+      }
+   }
+   else if(id == CHARTEVENT_OBJECT_CHANGE)
+   {
+      SaveDayState();
+      RedrawAllCanvases();
+      UpdateHud();
+      ChartRedraw(0);
+   }
+   else if(id == CHARTEVENT_OBJECT_DRAG || id == CHARTEVENT_CHART_CHANGE)
+   {
+      RedrawAllCanvases();
+      UpdateHud();
+      ChartRedraw(0);
+   }
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+{
+   if(trans.type == TRADE_TRANSACTION_ORDER_ADD)
+   {
+      ulong ordTicket = trans.order;
+      if(OrderSelect(ordTicket))
+      {
+         if(OrderGetString(ORDER_SYMBOL) == _Symbol)
+         {
+            ENUM_ORDER_TYPE oType = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+            bool isLimit = (oType == ORDER_TYPE_BUY_LIMIT || oType == ORDER_TYPE_SELL_LIMIT);
+
+            if(!isLimit)
+            {
+               if(!g_eaPlacingOrder)
+               {
+                  Print("Blocked New Order: Only limit orders inside a zone box are allowed.");
+                  g_trade.OrderDelete(ordTicket);
+               }
+            }
+            else
+            {
+               bool isBuyLimit = (oType == ORDER_TYPE_BUY_LIMIT);
+               double ordPrice = OrderGetDouble(ORDER_PRICE_OPEN);
+               int zIdx = FindContainingZone(ordPrice, TimeCurrent(), false);
+
+               bool validBoxDir = (zIdx >= 0) && IsDirectionAllowedInZone(g_zones[zIdx].type, isBuyLimit);
+               if(!validBoxDir)
+               {
+                  Print("Blocked Limit Order: Outside valid zone box or wrong zone direction.");
+                  g_trade.OrderDelete(ordTicket);
+               }
+            }
+         }
+      }
+   }
+
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD)
+      return;
+
+   if(!HistoryDealSelect(trans.deal))
+      return;
+
+   if(HistoryDealGetString(trans.deal, DEAL_SYMBOL) != _Symbol)
+      return;
+
+   ulong magic = (ulong)HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
+   long  entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
+
+   if(entry == DEAL_ENTRY_IN)
+   {
+      string cmt = HistoryDealGetString(trans.deal, DEAL_COMMENT);
+      int pos = StringFind(cmt, "ZG_ID:");
+
+      if(magic == InpMagicNumber && pos >= 0)
+      {
+         int zId  = (int)StringToInteger(StringSubstr(cmt, pos + 6));
+         int zIdx = FindZoneIndexById(zId);
+         if(zIdx >= 0)
+         {
+            g_zones[zIdx].tradesUsed++;
+            SaveDayState();
+            Print("Box ID ", zId, " (", ZoneTag(g_zones[zIdx].type), ") trade count: ",
+                  g_zones[zIdx].tradesUsed, "/", InpMaxTradesPerBox);
+            UpdateHud();
+            ChartRedraw(0);
+         }
+      }
+      else if(!g_eaPlacingOrder)
+      {
+         ulong posId = (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
+         if(PositionSelectByTicket(posId))
+         {
+            Print("Blocked direct New Order market entry: ", posId);
+            g_trade.PositionClose(posId);
+         }
+      }
+   }
+}
